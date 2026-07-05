@@ -1,0 +1,1920 @@
+--- a/vllm/config/speculative.py	2026-06-29 08:25:46.000000000 +0900
++++ b/vllm/config/speculative.py	2026-07-03 05:39:55.791956499 +0900
+@@ -299,6 +299,14 @@
+                 "eagle_aux_hidden_state_layer_ids",
+                 None,
+             )
++            if not layer_ids:
++                dflash_config = getattr(
++                    self.draft_model_config.hf_config, "dflash_config", None
++                )
++                if dflash_config and isinstance(dflash_config, dict):
++                    layer_ids = [
++                        i + 1 for i in dflash_config.get("target_layer_ids", [])
++                    ]
+             if layer_ids is not None:
+                 # Convert to tuple to make it hashable
+                 factors.append(tuple(layer_ids))
+@@ -1109,6 +1117,10 @@
+     def use_eagle(self) -> bool:
+         return self.method in ("eagle", "eagle3", "mtp", "dflash")
+ 
++    def requires_eagle_cache_drop(self) -> bool:
++        """Whether prefix cache hits must drop one block for hidden states."""
++        return self.use_eagle() and not self.use_dflash()
++
+     def use_dflash(self) -> bool:
+         return self.method == "dflash"
+ 
+--- a/vllm/model_executor/layers/attention/attention.py	2026-06-29 08:25:46.000000000 +0900
++++ b/vllm/model_executor/layers/attention/attention.py	2026-07-03 05:39:55.792053599 +0900
+@@ -218,6 +218,7 @@
+         kv_sharing_target_layer_name: str | None = None,
+         attn_backend: type[AttentionBackend] | None = None,
+         head_size_v: int | None = None,
++        use_mm_prefix: bool | None = None,
+         **extra_impl_args,
+     ) -> None:
+         """
+@@ -310,7 +311,11 @@
+ 
+         # NOTE: model_config may be None during certain tests
+         model_config = vllm_config.model_config
+-        self.use_mm_prefix = model_config is not None and model_config.is_mm_prefix_lm
++        self.use_mm_prefix = (
++            model_config is not None and model_config.is_mm_prefix_lm
++            if use_mm_prefix is None
++            else use_mm_prefix
++        )
+ 
+         # During model initialization, the default dtype is set as the model
+         # weight and activation dtype.
+--- a/vllm/model_executor/layers/quantization/base_config.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/model_executor/layers/quantization/base_config.py	2026-07-03 05:56:16.925438521 +0900
+@@ -48,11 +48,17 @@
+         raise NotImplementedError
+ 
+     # Not required functions
+-    def tie_weights(self, layer: torch.nn.Module, *args, **kwargs):
+-        """Tie layer's weights for the layer from another layer/tensors.
++    def tie_weights(self, layer: torch.nn.Module, embed_tokens: torch.nn.Module):
++        """Tie ``layer``'s weight to ``embed_tokens``' weight.
++
++        Backport of upstream vLLM PR #45544 (merged 2026-06-26): the default
++        shares the weight tensor, the standard behavior for tied word
++        embeddings (fixes tied quantized embeddings, e.g. ModelOpt Gemma4).
++        Quantization methods that need special weight handling override this.
+ 
+         Expects create_weights to have been called before on the layer."""
+-        raise NotImplementedError
++        layer.weight = embed_tokens.weight
++        return layer
+ 
+     def process_weights_after_loading(self, layer: nn.Module) -> None:
+         """Process the weight after loading.
+--- a/vllm/model_executor/models/qwen3_dflash.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/model_executor/models/qwen3_dflash.py	2026-07-03 06:03:06.840754190 +0900
+@@ -1,7 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+-from collections.abc import Iterable
++import os
++from collections.abc import Iterable, Mapping
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -34,6 +35,11 @@
+ from vllm.multimodal.inputs import NestedTensors
+ from vllm.transformers_utils.config import set_default_rope_theta
+ from vllm.v1.attention.backend import AttentionType
++from vllm.v1.kv_cache_interface import (
++    FullAttentionSpec,
++    KVCacheSpec,
++    SlidingWindowSpec,
++)
+ 
+ from .qwen2 import Qwen2MLP as Qwen3MLP
+ from .qwen3 import Qwen3ForCausalLM
+@@ -47,6 +53,261 @@
+ logger = init_logger(__name__)
+ 
+ 
++class _VanillaMarkov(nn.Module):
++    """Inlined DSpark VanillaMarkov low-rank transition-bias head.
++
++    Mirrors the training repo's markov_head.py VanillaMarkov param names EXACTLY
++    (markov_w1 = nn.Embedding(vocab, rank); markov_w2 = nn.Linear(rank, vocab,
++    bias=False)) so checkpoint tensors markov_head.markov_w1.weight /
++    markov_head.markov_w2.weight line up. Inlined (NOT imported from the repo)
++    because vLLM workers do not have the training repo root on sys.path.
++
++    B(x_{k-1}, :) = W2(W1[x_{k-1}]); the corrected logit for draft position k is
++    base_k + B(x_{k-1}, :), sampled left-to-right (semi-autoregressive).
++    """
++
++    def __init__(self, vocab_size: int, markov_rank: int) -> None:
++        super().__init__()
++        self.markov_w1 = nn.Embedding(vocab_size, markov_rank)
++        self.markov_w2 = nn.Linear(markov_rank, vocab_size, bias=False)
++
++    def compute_step_bias(
++        self, prev_token_ids: torch.Tensor, hidden_states: torch.Tensor | None = None
++    ) -> torch.Tensor:
++        # (B,) prev token ids -> (B, V) additive logit bias
++        # hidden_states ignored for vanilla (memoryless)
++        del hidden_states
++        return self.markov_w2(self.markov_w1(prev_token_ids.long()))
++
++    def compute_step_vec(
++        self, prev_token_ids: torch.Tensor, hidden_states: torch.Tensor | None = None
++    ) -> torch.Tensor:
++        """Pre-W2 low-rank step vector v s.t. compute_step_bias == markov_w2(v).
++
++        Returns (B, rank) so a top-N caller can gather only the N needed rows of
++        markov_w2.weight ([V, rank]) instead of reading the full V x rank matrix.
++        compute_step_bias(prev) == self.markov_w2(compute_step_vec(prev)) EXACTLY
++        (same w1 lookup, same gate for the gated subclass); this method is the
++        factored inner half, never a separate approximation.
++        """
++        del hidden_states
++        return self.markov_w1(prev_token_ids.long())
++
++
++class _GatedMarkovHead(_VanillaMarkov):
++    """Inlined DSpark GatedMarkovHead (official DeepSpec).
++
++    Adds a sigmoid gate conditioned on [hidden_state; prev_embedding] to
++    modulate the markov bias. Uses backbone hidden state for adaptive gating.
++    Param names match the training repo: markov_w1, markov_w2, gate_proj.
++    """
++
++    def __init__(self, vocab_size: int, markov_rank: int, hidden_size: int) -> None:
++        super().__init__(vocab_size=vocab_size, markov_rank=markov_rank)
++        self.gate_proj = nn.Linear(hidden_size + markov_rank, markov_rank)
++
++    def compute_step_bias(
++        self, prev_token_ids: torch.Tensor, hidden_states: torch.Tensor | None = None
++    ) -> torch.Tensor:
++        prev_emb = self.markov_w1(prev_token_ids.long())
++        if hidden_states is None:
++            return self.markov_w2(prev_emb)
++        gate = torch.sigmoid(
++            self.gate_proj(torch.cat([hidden_states, prev_emb], dim=-1))
++        ).to(dtype=prev_emb.dtype)
++        return self.markov_w2(gate * prev_emb)
++
++    def compute_step_vec(
++        self, prev_token_ids: torch.Tensor, hidden_states: torch.Tensor | None = None
++    ) -> torch.Tensor:
++        """Pre-W2 low-rank step vector for the gated head (see base docstring).
++
++        compute_step_bias(prev, h) == self.markov_w2(compute_step_vec(prev, h))
++        EXACTLY: the gate (or the hidden_states-is-None passthrough) is applied
++        here, identically to compute_step_bias, so the only thing the top-N
++        caller changes is which rows of markov_w2.weight get multiplied in.
++        """
++        prev_emb = self.markov_w1(prev_token_ids.long())
++        if hidden_states is None:
++            return prev_emb
++        gate = torch.sigmoid(
++            self.gate_proj(torch.cat([hidden_states, prev_emb], dim=-1))
++        ).to(dtype=prev_emb.dtype)
++        return gate * prev_emb
++
++
++def _markov_topn_from_env() -> int:
++    """Read DSPARK_MARKOV_TOPN (opt-in). 0 (default) / <=0 / unparsable -> off.
++
++    When >0 the markov transition-bias is computed only for the top-N base-logit
++    candidates per position, replacing the full V x rank markov_w2 GEMV
++    (~127 MB HBM read for V=248320) with an N x rank gather (~1 MB for N=2048).
++    Default 0 keeps the byte-identical full path; this is a pure serve knob.
++    """
++    try:
++        return int(os.environ.get("DSPARK_MARKOV_TOPN", "0") or "0")
++    except (TypeError, ValueError):
++        return 0
++
++
++def _markov_topn_sparse_bias(
++    step_vec: torch.Tensor,  # [B, rank] pre-W2 vector (compute_step_vec output)
++    w2_weight: torch.Tensor,  # [V, rank] markov_w2.weight
++    topn_idx: torch.Tensor,  # [B, N] long, per-row top-N base-logit indices
++) -> torch.Tensor:
++    """Sparse markov bias at only the top-N indices: bias[b, n] = <W2[idx], v>.
++
++    Gathers N rows of markov_w2.weight per row and dots them with the low-rank
++    step vector, so bias[b, n] == compute_step_bias(prev)[b, topn_idx[b, n]] up
++    to fp accumulation order (same sum over `rank`). Returns [B, N] in the head
++    dtype (caller casts to the base-logit dtype), mirroring compute_step_bias's
++    own dtype before its .to(base.dtype) cast. HBM read is B*N*rank vs B*V*rank.
++    """
++    # w2_weight[topn_idx] -> [B, N, rank]; bmm with v[B, rank, 1] -> [B, N, 1].
++    w2_rows = w2_weight[topn_idx]
++    return torch.bmm(w2_rows, step_vec.unsqueeze(-1)).squeeze(-1)
++
++
++def _markov_semiar_sample_block(
++    base_logits: torch.Tensor,  # [B, num_spec, V] base draft logits (model dtype)
++    first_prev_token_ids: torch.Tensor,  # [B] verified token before pos 0
++    compute_step_bias,  # callable: prev_ids[B] long -> bias[B, V]
++    temperature: torch.Tensor,  # [B, num_spec] per-request-per-pos sampling temp
++    all_random: bool,  # sampling_metadata.all_random
++    sample_fn,  # callable: probs[B, V] float32 -> tokens[B] long (random draw)
++    sampling_eps: float = 1e-5,
++    topn: int = 0,  # DSPARK_MARKOV_TOPN; >0 & <V -> sparse top-N bias path
++    compute_step_vec=None,  # callable: prev_ids[B] long -> step_vec[B, rank]
++    w2_weight: torch.Tensor | None = None,  # markov_w2.weight [V, rank]
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Pure-torch LEFT-TO-RIGHT semi-AR markov-biased SAMPLING block.
++
++    Self-contained (only torch + injected callables) so it is unit-testable on
++    CPU without vLLM/CUDA. Mirrors compute_probs_and_sample_next_token's math
++    EXACTLY -- per-row temperature division, fp32 softmax, and the mixed-batch
++    greedy-row torch.where override -- but folds in the markov bias and feeds the
++    realized predecessor back at each step.
++
++    At position k the realized previous token biases the logit; the returned
++    probs[:, k] is the EXACT softmax distribution position k sampled from
++    (q_k = softmax((base_k + bias(prev_{k-1})) / T_row)). This identity is what
++    makes standard rejection sampling lossless: accepted dist == target dist iff
++    reported q == the draft's actual sampling dist.
++
++    Returns (tokens [B, num_spec] long, probs [B, num_spec, V] float32).
++    """
++    B, S, V = base_logits.shape
++    if S == 0:
++        return (
++            base_logits.new_empty((B, 0), dtype=torch.long),
++            base_logits.new_empty((B, 0, V), dtype=torch.float32),
++        )
++    out = base_logits.new_empty((B, S), dtype=torch.long)
++    probs_out = base_logits.new_empty((B, S, V), dtype=torch.float32)
++    prev = first_prev_token_ids.long()
++    # Opt-in top-N sparse markov bias. topn>=V would cover the whole vocab, so it
++    # falls back to the exact full path (identical result, no reason to gather V
++    # rows); topn<=0 is off. Only 0<topn<V takes the gather/scatter branch.
++    # PERF GUARD: the gather reads B*topn rows of markov_w2.weight (no cross-row
++    # reuse) vs the full path streaming the [V, rank] weight ONCE for the whole
++    # batch. Break-even is B*topn == V; above it the "sparse" path reads MORE HBM
++    # than full (and gather is less bandwidth-efficient than a streamed GEMM), so
++    # at high concurrency we must fall back to full. Only take top-N when
++    # B*topn < V.
++    use_topn = (
++        topn > 0
++        and topn < V
++        and B * topn < V
++        and compute_step_vec is not None
++        and w2_weight is not None
++    )
++    for k in range(S):
++        if use_topn:
++            base_k = base_logits[:, k, :]
++            # top-N base-logit candidates; only these receive a bias, every other
++            # token keeps its exact base logit (full-V softmax preserved below).
++            _, idx = torch.topk(base_k, topn, dim=-1)  # [B, N]
++            step_vec = compute_step_vec(prev)
++            sparse = _markov_topn_sparse_bias(step_vec, w2_weight, idx)
++            logits_k = base_k.clone()
++            logits_k.scatter_add_(-1, idx, sparse.to(logits_k.dtype))
++        else:
++            logits_k = base_logits[:, k, :] + compute_step_bias(prev).to(
++                base_logits.dtype
++            )
++        t_k = temperature[:, k]
++        is_greedy = None
++        if not all_random:
++            # Mixed batch: greedy rows divide by 1.0 (then argmax-override below),
++            # exactly as compute_probs_and_sample_next_token does.
++            is_greedy = t_k < sampling_eps
++            t_k = torch.where(is_greedy, torch.ones_like(t_k), t_k)
++        probs_k = (logits_k / t_k.unsqueeze(-1)).softmax(dim=-1, dtype=torch.float32)
++        # Record the reported q BEFORE drawing, so an in-place sampler cannot
++        # corrupt it (indexed assignment copies into probs_out's own storage).
++        probs_out[:, k, :] = probs_k
++        tok_k = sample_fn(probs_k).to(torch.long)
++        if is_greedy is not None:
++            greedy_tok = probs_k.argmax(dim=-1)
++            tok_k = torch.where(is_greedy, greedy_tok, tok_k)
++        out[:, k] = tok_k
++        prev = out[:, k]
++    return out, probs_out
++
++
++_DFLASH_VALID_LAYER_TYPES = frozenset({"full_attention", "sliding_attention"})
++
++
++def _get_dflash_layer_types(config: Qwen3Config) -> tuple[str, ...]:
++    layer_types = getattr(config, "layer_types", None)
++    if layer_types is None:
++        return ("full_attention",) * config.num_hidden_layers
++    if len(layer_types) != config.num_hidden_layers:
++        raise ValueError(
++            f"DFlash layer_types length {len(layer_types)} does not match "
++            f"num_hidden_layers {config.num_hidden_layers}."
++        )
++    invalid = set(layer_types) - _DFLASH_VALID_LAYER_TYPES
++    if invalid:
++        raise ValueError(f"Invalid DFlash layer_type(s): {sorted(invalid)}.")
++    if "sliding_attention" in layer_types and not getattr(
++        config, "sliding_window", None
++    ):
++        raise ValueError(
++            "DFlash sliding_attention layers require `sliding_window` in config."
++        )
++    return tuple(layer_types)
++
++
++class DFlashAttention(Attention):
++    """Attention with DFlash-specific KV allocation semantics.
++
++    The compute path keeps the layer's configured sliding window. The KV cache
++    spec is widened to full attention because DFlash writes every context KV
++    before drafting and cannot evict old context blocks from draft layers.
++    """
++
++    def __init__(self, *args, **kwargs) -> None:
++        # DFlash draft attention runs over text/query tokens with prewritten K/V.
++        # Do not inherit a multimodal-prefix mask requirement from the target.
++        kwargs.setdefault("use_mm_prefix", False)
++        super().__init__(*args, **kwargs)
++
++    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
++        spec = super().get_kv_cache_spec(vllm_config)
++        if isinstance(spec, SlidingWindowSpec):
++            return FullAttentionSpec(
++                block_size=spec.block_size,
++                num_kv_heads=spec.num_kv_heads,
++                head_size=spec.head_size,
++                head_size_v=getattr(spec, "head_size_v", spec.head_size),
++                dtype=spec.dtype,
++                kv_quant_mode=spec.kv_quant_mode,
++                page_size_padded=spec.page_size_padded,
++            )
++        return spec
++
++
+ class DFlashQwen3Attention(nn.Module):
+     """Attention for DFlash speculative decoding.
+ 
+@@ -66,6 +327,7 @@
+         attention_bias: bool = False,
+         cache_config: CacheConfig | None = None,
+         quant_config: QuantizationConfig | None = None,
++        sliding_window: int | None = None,
+         prefix: str = "",
+         attn_type: str = AttentionType.DECODER,
+     ) -> None:
+@@ -109,13 +371,14 @@
+             max_position=max_position,
+             rope_parameters=rope_parameters,
+         )
+-        self.attn = Attention(
++        self.attn = DFlashAttention(
+             self.num_heads,
+             self.head_dim,
+             self.scaling,
+             num_kv_heads=self.num_kv_heads,
+             cache_config=cache_config,
+             quant_config=quant_config,
++            per_layer_sliding_window=sliding_window,
+             prefix=f"{prefix}.attn",
+             attn_type=attn_type,
+         )
+@@ -158,12 +421,17 @@
+         config: Qwen3Config,
+         cache_config: CacheConfig | None = None,
+         quant_config: QuantizationConfig | None = None,
++        layer_type: str = "full_attention",
+         prefix: str = "",
+     ) -> None:
+         super().__init__()
+         self.hidden_size = config.hidden_size
++        self.layer_type = layer_type
+         set_default_rope_theta(config, default_theta=1000000)
+         attn_type = AttentionType.DECODER
++        sliding_window = (
++            config.sliding_window if layer_type == "sliding_attention" else None
++        )
+ 
+         self.self_attn = DFlashQwen3Attention(
+             hidden_size=self.hidden_size,
+@@ -175,6 +443,7 @@
+             head_dim=getattr(config, "head_dim", None),
+             cache_config=cache_config,
+             quant_config=quant_config,
++            sliding_window=sliding_window,
+             rope_parameters=config.rope_parameters,
+             prefix=f"{prefix}.self_attn",
+             attn_type=attn_type,
+@@ -242,7 +511,14 @@
+             self.config.hidden_size,
+             prefix=maybe_prefix(prefix, "embed_tokens"),
+         )
++        target_config = vllm_config.model_config.hf_text_config
++        self.embed_normalizer: float | None = None
++        if str(getattr(target_config, "model_type", "")).startswith("gemma4"):
++            # Gemma4 scales token embeddings by sqrt(hidden_size). DFlash
++            # shares the target embeddings, so the draft path must match.
++            self.embed_normalizer = target_config.hidden_size**0.5
+ 
++        self.layer_types = _get_dflash_layer_types(self.config)
+         self.layers = nn.ModuleList(
+             [
+                 DFlashQwen3DecoderLayer(
+@@ -250,11 +526,17 @@
+                     config=self.config,
+                     cache_config=current_vllm_config.cache_config,
+                     quant_config=self.quant_config,
++                    layer_type=self.layer_types[layer_idx],
+                     prefix=maybe_prefix(prefix, f"layers.{layer_idx + start_layer_id}"),
+                 )
+                 for layer_idx in range(self.config.num_hidden_layers)
+             ]
+         )
++        self.sliding_attention_layer_names = {
++            layer.self_attn.attn.layer_name
++            for layer in self.layers
++            if layer.layer_type == "sliding_attention"
++        }
+         if self.use_aux_hidden_state:
+             num_features_to_use = self.config.num_hidden_layers
+             if "target_layer_ids" in drafter_config:
+@@ -282,9 +564,52 @@
+             self.config.hidden_size,
+             eps=self.config.rms_norm_eps,
+         )
++        # DSpark VanillaMarkov semi-AR draft head. Built only when the config
++        # declares markov_rank>0; otherwise None, so non-markov checkpoints
++        # (markov_rank absent -> 0) build nothing and stay byte-identical to
++        # before. Submodule path is model.markov_head.*, which the existing
++        # load_weights "model."+name rename loads automatically (no
++        # load_weights change needed).
++        markov_rank = int(getattr(self.config, "markov_rank", 0) or 0)
++        markov_head_type = str(getattr(self.config, "markov_head_type", "vanilla") or "vanilla").lower()
++        if markov_rank > 0:
++            if markov_head_type == "gated":
++                self.markov_head = _GatedMarkovHead(
++                    self.config.vocab_size, markov_rank, self.config.hidden_size
++                )
++            else:
++                self.markov_head = _VanillaMarkov(self.config.vocab_size, markov_rank)
++        else:
++            self.markov_head = None
++        # DSpark confidence head (DeepSpec AcceptRatePredictor, common.py:43-49):
++        # a single Linear predicting the per-position accept-rate LOGIT
++        # ("is one more draft token worth it?"). Built ONLY when the config
++        # declares confidence_head=True; otherwise None, so checkpoints without
++        # it (key absent -> False) build nothing and stay byte-identical to
++        # before. Submodule path model.confidence_head.* is loaded by the same
++        # "model."+name rename in DFlashQwen3ForCausalLM.load_weights that
++        # already handles markov_head (no load_weights change needed) -- this is
++        # exactly what resolves the `KeyError: confidence_head.bias` on serve.
++        # in_dim = hidden_size (+ markov_rank when confidence_head_with_markov),
++        # matching the trained checkpoint (5120 + 256 = 5376). NO explicit dtype:
++        # the head inherits the draft-model init dtype (bf16) just like markov_head
++        # and the official DeepSpec AcceptRatePredictor (common.py:43-49). This is
++        # deliberate -- the head was TRAINED with a bf16 GEMM (train_head.py:594-616:
++        # feats=draft_hidden(bf16), conf_head(feats), output .float()), so a bf16
++        # serve GEMM reproduces the exact calibration the threshold was tuned for.
++        if bool(getattr(self.config, "confidence_head", False)):
++            conf_in = self.config.hidden_size + (
++                markov_rank
++                if bool(getattr(self.config, "confidence_head_with_markov", False))
++                else 0
++            )
++            self.confidence_head = nn.Linear(conf_in, 1, bias=True)
++        else:
++            self.confidence_head = None
+ 
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+-        return self.embed_tokens(input_ids)
++        embeds = self.embed_tokens(input_ids)
++        return embeds * self.embed_normalizer if self.embed_normalizer else embeds
+ 
+     def _build_fused_kv_buffers(self) -> None:
+         """Build fused weight buffers for precompute_and_store_context_kv.
+@@ -345,7 +670,7 @@
+         self,
+         context_states: torch.Tensor,
+         context_positions: torch.Tensor,
+-        context_slot_mapping: torch.Tensor | None = None,
++        context_slot_mapping: torch.Tensor | Mapping[str, torch.Tensor] | None = None,
+     ) -> None:
+         """Precompute K/V for context states write them into each layer's KV cache.
+ 
+@@ -426,13 +751,18 @@
+         all_k_final = all_k_flat.view(L, num_ctx, nkv, hd)
+         for i in range(L):
+             attn = self._attn_layers[i]
++            layer_slot_mapping = (
++                context_slot_mapping[attn.layer_name]
++                if isinstance(context_slot_mapping, Mapping)
++                else context_slot_mapping
++            )
+             kv_cache = attn.kv_cache
+             attn.impl.do_kv_cache_update(
+                 attn,
+                 all_k_final[i],
+                 all_v[i],
+                 kv_cache,
+-                context_slot_mapping,
++                layer_slot_mapping,
+             )
+ 
+     def forward(
+@@ -511,7 +841,9 @@
+             prefix=maybe_prefix(prefix, "lm_head"),
+         )
+         self.logits_processor = LogitsProcessor(
+-            self.config.draft_vocab_size, scale=logit_scale
++            self.config.draft_vocab_size,
++            scale=logit_scale,
++            soft_cap=getattr(self.config, "final_logit_softcapping", None),
+         )
+         target_vocab_size = vllm_config.model_config.get_vocab_size()
+         if self.config.draft_vocab_size != target_vocab_size:
+@@ -555,17 +887,293 @@
+         logits_new[:, targets] = logits
+         return logits_new
+ 
++    @torch.no_grad()
++    def sample_draft_block_semiar(
++        self,
++        sample_hidden_states: torch.Tensor,
++        first_prev_token_ids: torch.Tensor,
++        num_spec: int,
++    ) -> torch.Tensor:
++        """LEFT-TO-RIGHT (semi-autoregressive) markov-biased greedy draft block.
++
++        Produces the parallel-drafted block one position at a time: position k's
++        argmax is taken over base_k + markov_bias(prev_token), where prev_token
++        is the token argmax'd at position k-1 (first_prev = the verified bonus
++        token before draft pos 0). LOSSLESS under greedy because the target
++        verify re-checks every drafted token against the target argmax,
++        independent of how the draft was produced.
++
++        Returns [B, num_spec] long tensor, matching the .view(-1, num_spec)
++        contract of the parallel-drafting early-exit path.
++        """
++        mk = self.model.markov_head
++        assert mk is not None, (
++            "sample_draft_block_semiar called without a markov_head"
++        )
++        # The markov head is trained in the (draft == target) vocab space. The
++        # d2t remap path is intentionally NOT supported here: with d2t != None
++        # the base logits live in draft-vocab space while the markov bias lives
++        # in target-vocab space (shape mismatch), and the L->R feedback loop
++        # would index markov_w1 with draft-vocab ids. Fail loudly rather than
++        # silently dropping the bias. (Follow-up could remap out at the end via
++        # out = self.draft_id_to_target_id[out] AND project the bias/feedback
++        # into draft space, but AEON has draft_vocab == vocab so d2t is None.)
++        assert self.draft_id_to_target_id is None, (
++            "VanillaMarkov semi-AR draft requires draft_vocab_size == target "
++            "vocab_size (draft_id_to_target_id is None); the d2t remap path is "
++            "not implemented."
++        )
++        # Base draft logits ONCE, draft-vocab space, mirroring compute_logits
++        # but WITHOUT the d2t scatter (guarded None above). Stay on-device:
++        # no .item()/D2H inside the loop.
++        base = self.logits_processor(self.lm_head, sample_hidden_states)
++        B = sample_hidden_states.shape[0] // num_spec
++        V = base.shape[-1]
++        assert V == mk.markov_w2.weight.shape[0], (
++            f"draft logits vocab {V} != markov bias vocab "
++            f"{mk.markov_w2.weight.shape[0]}"
++        )
++        assert first_prev_token_ids.shape[0] == B, (
++            f"first_prev_token_ids batch {first_prev_token_ids.shape[0]} != "
++            f"derived batch {B} (rows={sample_hidden_states.shape[0]}, "
++            f"num_spec={num_spec})"
++        )
++        base = base.view(B, num_spec, V)
++        # Fused semi-AR: use mk.compute_step_bias but with pre-allocated buffers
++        # and in-place add+argmax to reduce kernel launches per iteration.
++        # Original: 8 × (embed+linear+add+argmax) = 32 launches
++        # Optimized: 8 × (compute_step_bias+add+argmax) = 24, no intermediate allocs
++        # GatedMarkovHead: passes hidden_states per position for gate conditioning.
++        out = base.new_empty((B, num_spec), dtype=torch.long)
++        prev = first_prev_token_ids.long()
++        # Pre-allocate bias buffer to avoid per-step allocation
++        bias_buf = base.new_empty((B, V))
++        # Reshape sample_hidden_states to [B, num_spec, H] for gated head access
++        hs_per_pos = sample_hidden_states.view(B, num_spec, -1)
++        # Opt-in top-N sparse markov bias (DSPARK_MARKOV_TOPN). Every non-top-N
++        # token keeps its base logit (its bias is defined to be 0), so the top-N
++        # argmax equals the TRUE full-base+bias argmax ONLY WHEN the full-bias
++        # winner lies inside base-top-N; if a token outside base-top-N would have
++        # won under the full bias, top-N misses it -> an accept-affecting
++        # TRUNCATION (an approximation of the full-bias argmax), NOT an identity.
++        # This is safe: losslessness is guaranteed by verify (the target re-checks
++        # every drafted token); top-N can at most shift which token is proposed
++        # (accept rate), never correctness. topn>=V falls back to the full path.
++        # PERF GUARD (same as the block path): only worthwhile when B*topn < V,
++        # else the per-row gather reads more HBM than the streamed full weight.
++        topn = _markov_topn_from_env()
++        use_topn = 0 < topn < V and B * topn < V
++        w2w = mk.markov_w2.weight if use_topn else None
++        for k in range(num_spec):
++            hs_k = hs_per_pos[:, k, :] if hasattr(mk, 'gate_proj') else None
++            if use_topn:
++                base_k = base[:, k, :]
++                _, idx = torch.topk(base_k, topn, dim=-1)  # [B, N]
++                step_vec = mk.compute_step_vec(prev, hidden_states=hs_k)
++                sparse = _markov_topn_sparse_bias(step_vec, w2w, idx).to(base.dtype)
++                bias_buf.copy_(base_k)
++                bias_buf.scatter_add_(-1, idx, sparse)
++            else:
++                bias = mk.compute_step_bias(prev, hidden_states=hs_k).to(base.dtype)
++                # Fused add + argmax via in-place add then argmax
++                torch.add(base[:, k, :], bias, out=bias_buf)
++            tok = bias_buf.argmax(dim=-1)
++            out[:, k] = tok
++            prev = tok
++        return out  # [B, num_spec]
++
++    @torch.no_grad()
++    def sample_draft_block_semiar_sample(
++        self,
++        sample_hidden_states: torch.Tensor,
++        first_prev_token_ids: torch.Tensor,
++        num_spec: int,
++        temperature: torch.Tensor,
++        all_random: bool,
++        use_fp64_gumbel: bool = False,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """LEFT-TO-RIGHT (semi-AR) markov-biased SAMPLING draft block (temp>0).
++
++        LOSSLESS counterpart of sample_draft_block_semiar (the greedy variant):
++        each position k is SAMPLED -- not argmax'd -- from
++            q_k = softmax((base_k + markov_bias(prev_{k-1})) / T_row)
++        and that EXACT q_k is returned as the corrected proposal probs. Standard
++        rejection sampling is lossless iff the reported q equals the distribution
++        the draft actually sampled from; here they are the same tensor, computed
++        from the same logits, same per-row temperature, and the realized
++        left-to-right predecessor -- so the contract holds by construction.
++
++        Math mirrors compute_probs_and_sample_next_token EXACTLY (per-row temp
++        division, fp32 softmax, exponential-noise / Gumbel-max draw, and the
++        greedy-row argmax override for mixed batches), applied position-by-
++        position with the markov bias folded in and prev fed back.
++
++        temperature is sampling_metadata.temperature, length B*num_spec, laid out
++        request-major / position-minor (same layout as sample_hidden_states and
++        the parallel path's draft_probs.view(-1, num_spec, V)).
++
++        Returns (sampled_tokens [B, num_spec] long, corrected_probs
++        [B, num_spec, V] float32). corrected_probs matches the parallel path's
++        _last_draft_probs layout (request-major, position, vocab; float32;
++        contiguous).
++        """
++        from vllm.v1.sample.ops.topk_topp_sampler import (
++            empty_exponential_noise_like,
++            sample_with_exponential_noise,
++        )
++        from vllm.v1.sample.sampler import _SAMPLING_EPS
++
++        mk = self.model.markov_head
++        assert mk is not None, (
++            "sample_draft_block_semiar_sample called without a markov_head"
++        )
++        # Same d2t guard as the greedy path: the markov head lives in the
++        # draft==target vocab space; the remap path is not implemented.
++        assert self.draft_id_to_target_id is None, (
++            "VanillaMarkov semi-AR SAMPLING draft requires draft_vocab_size == "
++            "target vocab_size (draft_id_to_target_id is None); the d2t remap "
++            "path is not implemented."
++        )
++        base = self.logits_processor(self.lm_head, sample_hidden_states)
++        B = sample_hidden_states.shape[0] // num_spec
++        V = base.shape[-1]
++        assert V == mk.markov_w2.weight.shape[0], (
++            f"draft logits vocab {V} != markov bias vocab "
++            f"{mk.markov_w2.weight.shape[0]}"
++        )
++        assert first_prev_token_ids.shape[0] == B, (
++            f"first_prev_token_ids batch {first_prev_token_ids.shape[0]} != "
++            f"derived batch {B} (rows={sample_hidden_states.shape[0]}, "
++            f"num_spec={num_spec})"
++        )
++        assert temperature is not None, (
++            "sample_draft_block_semiar_sample requires a temperature tensor "
++            "(only reached when sampling_metadata is not all_greedy)."
++        )
++        base = base.view(B, num_spec, V)
++        # temperature may be per-request [B] (vLLM sampling_metadata.temperature),
++        # per-position [B*num_spec], or a scalar -> broadcast to [B, num_spec].
++        _t = temperature.reshape(-1)
++        if _t.numel() == B * num_spec:
++            temp = _t.view(B, num_spec)
++        elif _t.numel() == B:
++            temp = _t.view(B, 1).expand(B, num_spec)
++        else:
++            temp = _t.reshape(1, 1).expand(B, num_spec)
++
++        def _gumbel_sample(probs: torch.Tensor) -> torch.Tensor:
++            # Mirror compute_probs_and_sample_next_token's draw exactly:
++            # exponential (Gumbel-max) noise, sampled from probs.clone() so the
++            # returned probs (used as rejection-sampling q) stay intact.
++            noise = empty_exponential_noise_like(probs, use_fp64_gumbel)
++            noise.exponential_()
++            return sample_with_exponential_noise(probs.clone(), noise)
++
++        # Opt-in top-N sparse markov bias (DSPARK_MARKOV_TOPN). The sampling path
++        # keeps the full-V softmax; only the bias term is sparsified (top-N base
++        # candidates get the bias, all other tokens keep their exact base logit).
++        # The resulting q_k is a TRUNCATION of the full-bias distribution (tokens
++        # whose bias would have mattered but sit outside base-top-N are omitted) --
++        # an approximation that shifts accept, NOT correctness. Losslessness still
++        # holds because rejection sampling only needs the reported q_k to equal the
++        # distribution actually sampled from, and here they are the SAME tensor.
++        # NOTE: like the full path here, the gated head is fed prev only
++        # (hidden=None) -> compute_step_vec matches compute_step_bias(prev)
++        # bit-for-bit at the inner (pre-W2) vector.
++        # PERF: the block applies the same B*topn<V guard internally.
++        topn = _markov_topn_from_env()
++        return _markov_semiar_sample_block(
++            base,
++            first_prev_token_ids,
++            mk.compute_step_bias,
++            temp,
++            all_random,
++            _gumbel_sample,
++            sampling_eps=_SAMPLING_EPS,
++            topn=topn,
++            compute_step_vec=mk.compute_step_vec,
++            w2_weight=mk.markov_w2.weight,
++        )
++
++    @torch.no_grad()
++    def predict_confidence_step(
++        self,
++        sample_hidden_states: torch.Tensor,
++        draft_token_ids: torch.Tensor,
++        first_prev_token_ids: torch.Tensor,
++        num_spec: int,
++    ) -> torch.Tensor:
++        """Per-position confidence (accept-rate) LOGITS for the realized draft block.
++
++        Mirrors the official DeepSpec DSparkModel.predict_confidence_step
++        (qwen3/modeling.py:293-308) + draft_ops._predict_confidence_logits EXACTLY:
++
++          prev_token_ids = cat([first_prev, realized_block[:, :-1]])   # SERVE prev
++          prev_emb       = markov_head.get_prev_embeddings(prev).to(hidden.dtype)
++          features       = cat([draft_hidden, prev_emb], dim=-1)
++          logit          = confidence_head(features).float()
++
++        draft_hidden == sample_hidden_states (the post-norm hidden fed to lm_head;
++        same tensor used as draft_hidden in train_head.py:567-568). The predecessor
++        is the SERVE-PATH realized token (sampled/argmax'd at k-1, first_prev for
++        k=0), NOT the teacher-forced prev used in training -- this is the intended
++        serve feature (design CONFIDENCE_HEAD_DESIGN.md §9). This logit is consumed
++        ONLY for the dynamic-K prefix-length decision; it never changes which tokens
++        are proposed, so it cannot affect losslessness.
++
++        Args:
++          sample_hidden_states: [B*num_spec, H] request-major / position-minor.
++          draft_token_ids:      [B, num_spec] the realized drafted block.
++          first_prev_token_ids: [B] the verified bonus token before draft pos 0.
++          num_spec:             block size (num_speculative_tokens).
++        Returns:
++          [B, num_spec] float32 accept-rate logits.
++        """
++        conf = self.model.confidence_head
++        assert conf is not None, (
++            "predict_confidence_step called without a confidence_head"
++        )
++        H = sample_hidden_states.shape[-1]
++        B = sample_hidden_states.shape[0] // num_spec
++        hidden = sample_hidden_states.view(B, num_spec, H)
++        if bool(getattr(self.config, "confidence_head_with_markov", False)):
++            mk = self.model.markov_head
++            assert mk is not None, (
++                "confidence_head_with_markov=True but markov_head is None"
++            )
++            # prev[:,0]=first_prev, prev[:,k]=realized draft token at k-1.
++            prev = torch.cat(
++                [
++                    first_prev_token_ids.view(B, 1).long(),
++                    draft_token_ids[:, :-1].long(),
++                ],
++                dim=1,
++            )  # [B, num_spec]
++            # get_prev_embeddings == markov_w1(prev) (markov_head.py:73-74).
++            prev_emb = mk.markov_w1(prev).to(dtype=hidden.dtype)  # [B, num_spec, r]
++            features = torch.cat([hidden, prev_emb], dim=-1)
++        else:
++            features = hidden
++        # Match the head's own param dtype for the GEMM (bf16 to mirror training);
++        # cast guards against a float32 head built from an older checkpoint.
++        features = features.to(conf.weight.dtype)
++        return conf(features).squeeze(-1).float()  # [B, num_spec]
++
+     def precompute_and_store_context_kv(
+         self,
+         context_states: torch.Tensor,
+         context_positions: torch.Tensor,
+-        context_slot_mapping: torch.Tensor | None = None,
++        context_slot_mapping: torch.Tensor | Mapping[str, torch.Tensor] | None = None,
+     ) -> None:
+         """Precompute projected + RoPE'd K/V and write to cache."""
+         self.model.precompute_and_store_context_kv(
+             context_states, context_positions, context_slot_mapping
+         )
+ 
++    @property
++    def sliding_attention_layer_names(self) -> set[str]:
++        return self.model.sliding_attention_layer_names
++
+     def combine_hidden_states(
+         self,
+         hidden_states: torch.Tensor,
+--- a/vllm/transformers_utils/configs/speculators/algos.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/transformers_utils/configs/speculators/algos.py	2026-07-03 05:39:55.792235269 +0900
+@@ -99,19 +99,29 @@
+     - target_hidden_size: Hidden size of the target model
+     - mask_token_id (required): Token ID used for parallel drafting mask
+         placeholders
+-    - aux_hidden_state_layer_ids (required): Layer indices from the target
+-        model whose intermediate hidden states are used as context for the
+-        DFlash drafter. Mapped to both eagle_aux_hidden_state_layer_ids
+-        (for gpu_model_runner) and dflash_config.target_layer_ids (for the
+-        DFlash model).
++    - aux_hidden_state_layer_ids (required): DFlash target layer indices whose
++        intermediate hidden states are used as context for the DFlash drafter.
++        Mapped to dflash_config.target_layer_ids for the DFlash model. The
++        runner-facing eagle_aux_hidden_state_layer_ids are shifted by one to
++        match vLLM's hidden-state extraction semantics.
+     """
+     pre_trained_config["architectures"] = ["DFlashDraftModel"]
+     pre_trained_config["draft_vocab_size"] = config_dict.get("draft_vocab_size")
+     if config_dict.get("target_hidden_size") is not None:
+         pre_trained_config["target_hidden_size"] = config_dict["target_hidden_size"]
++    for key in (
++        "layer_types",
++        "use_sliding_window",
++        "sliding_window",
++        "max_window_layers",
++    ):
++        if key in config_dict:
++            pre_trained_config[key] = config_dict[key]
+ 
+     aux_layer_ids = config_dict["aux_hidden_state_layer_ids"]
+-    pre_trained_config["eagle_aux_hidden_state_layer_ids"] = aux_layer_ids
++    pre_trained_config["eagle_aux_hidden_state_layer_ids"] = [
++        i + 1 for i in aux_layer_ids
++    ]
+ 
+     # DFlash configs use different indexing for the target layers, see #40727
+     pre_trained_config["dflash_config"] = {
+--- a/vllm/v1/attention/backends/triton_attn.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/v1/attention/backends/triton_attn.py	2026-07-03 05:39:55.792285499 +0900
+@@ -113,8 +113,11 @@
+         self.num_heads_q = model_config.get_num_attention_heads(
+             vllm_config.parallel_config
+         )
+-        self.num_heads_kv = model_config.get_num_kv_heads(vllm_config.parallel_config)
+-        self.headdim = model_config.get_head_size()
++        # Some models (e.g. Gemma4) use different KV/head geometry for
++        # different attention layer groups, so size decode metadata from the
++        # actual KV cache spec instead of the model-wide defaults.
++        self.num_heads_kv = kv_cache_spec.num_kv_heads
++        self.headdim = kv_cache_spec.head_size
+ 
+         # Check if CUDA Graphs are enabled for decode
+         self.decode_cudagraph_enabled = (
+--- a/vllm/v1/core/kv_cache_utils.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/v1/core/kv_cache_utils.py	2026-07-03 05:39:55.792383979 +0900
+@@ -1386,9 +1386,9 @@
+         kv_cache_tensors = []
+         for i in range(group_size):
+             shared_by = []
+-            for j in range(len(kv_cache_groups)):
+-                if i < len(kv_cache_groups[j].layer_names):
+-                    shared_by.append(kv_cache_groups[j].layer_names[i])
++            for group in kv_cache_groups:
++                if i < len(group.layer_names):
++                    shared_by.append(group.layer_names[i])
+             kv_cache_tensors.append(
+                 KVCacheTensor(size=page_size * num_blocks, shared_by=shared_by)
+             )
+--- a/vllm/v1/core/sched/scheduler.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/v1/core/sched/scheduler.py	2026-07-03 05:41:29.406499462 +0900
+@@ -227,6 +227,7 @@
+ 
+         speculative_config = vllm_config.speculative_config
+         self.use_eagle = False
++        self.requires_eagle_cache_drop = False
+         self.num_spec_tokens = vllm_config.num_speculative_tokens
+         self.num_lookahead_tokens = 0
+         self.dynamic_sd_lookup: list[int] | None = None
+@@ -239,6 +240,9 @@
+                 )
+             if speculative_config.use_eagle():
+                 self.use_eagle = True
++                self.requires_eagle_cache_drop = (
++                    speculative_config.requires_eagle_cache_drop()
++                )
+                 self.num_lookahead_tokens = self.num_spec_tokens
+             if speculative_config.uses_draft_model():
+                 self.num_lookahead_tokens = self.num_spec_tokens
+@@ -256,7 +260,7 @@
+             max_model_len=self.max_model_len,
+             max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,
+             enable_caching=self.cache_config.enable_prefix_caching,
+-            use_eagle=self.use_eagle,
++            use_eagle=self.requires_eagle_cache_drop,
+             log_stats=self.log_stats,
+             enable_kv_cache_events=self.enable_kv_cache_events,
+             dcp_world_size=self.dcp_world_size,
+@@ -351,13 +355,13 @@
+             # must be a multiple of `block_size`.
+             # As an exception, if `num_new_tokens` is less than `block_size`, the
+             # state is simply not cached, requiring no special handling.
+-            # Additionally, when Eagle mode is enabled, FullAttn prunes the last
+-            # matching block. To prevent this from causing a Mamba cache miss, the
+-            # last chunk must be not smaller than `block_size`.
++            # Additionally, when Eagle-style cache drop is enabled, FullAttn
++            # prunes the last matching block. To prevent this from causing a
++            # Mamba cache miss, the last chunk must be not smaller than
++            # `block_size`.
+             block_size = self.cache_config.block_size
+             last_cache_position = request.num_tokens - request.num_tokens % block_size
+-            # eagle prune
+-            if self.use_eagle:
++            if self.requires_eagle_cache_drop:
+                 last_cache_position = max(last_cache_position - block_size, 0)
+             num_computed_tokens_after_sched = num_computed_tokens + num_new_tokens
+             if num_computed_tokens_after_sched < last_cache_position:
+@@ -493,7 +497,7 @@
+                     request.num_computed_tokens,
+                     num_new_tokens,
+                     encoder_compute_budget,
+-                    shift_computed_tokens=1 if self.use_eagle else 0,
++                    shift_computed_tokens=1 if self.requires_eagle_cache_drop else 0,
+                 )
+ 
+             if self.need_mamba_block_aligned_split:
+@@ -823,7 +827,9 @@
+                             num_computed_tokens,
+                             num_new_tokens,
+                             encoder_compute_budget,
+-                            shift_computed_tokens=1 if self.use_eagle else 0,
++                            shift_computed_tokens=1
++                            if self.requires_eagle_cache_drop
++                            else 0,
+                         )
+                         if num_new_tokens == 0:
+                             # The request cannot be scheduled.
+--- a/vllm/v1/spec_decode/dflash.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/v1/spec_decode/dflash.py	2026-07-03 05:47:11.639443282 +0900
+@@ -1,17 +1,17 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+-from dataclasses import replace
+ from typing import Any
+ 
+ import torch
+ from typing_extensions import override
+ 
+-from vllm.config import VllmConfig
++from vllm.config import VllmConfig, replace
+ from vllm.forward_context import set_forward_context
+ from vllm.logger import init_logger
+ from vllm.triton_utils import triton
+ from vllm.v1.attention.backend import CommonAttentionMetadata
++from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
+ from vllm.v1.spec_decode.utils import copy_and_expand_dflash_inputs_kernel
+ 
+@@ -30,6 +30,7 @@
+         super().__init__(
+             vllm_config=vllm_config,
+             device=device,
++            # Request aux hidden states; DFlash turns them into context K/V.
+             pass_hidden_states_to_model=True,
+             runner=runner,
+         )
+@@ -50,6 +51,11 @@
+             dtype=torch.int64,
+             device=device,
+         )
++        self._slot_mapping_buffers_by_gid: dict[
++            int, tuple[torch.Tensor, torch.Tensor]
++        ] = {}
++        self._draft_block_size_by_gid: dict[int, int] = {}
++        self._draft_block_tables: dict[int, torch.Tensor] = {}
+         self._context_positions_buffer = torch.zeros(
+             self.max_num_tokens,
+             dtype=torch.int64,
+@@ -65,12 +71,44 @@
+             self.max_positions + 1, device=device, dtype=torch.int32
+         )
+ 
+-        # For DFlash we use the input embeddings to embed the mask token
++        # DFlash embeds mask tokens directly.
+         self.parallel_drafting_hidden_state_tensor = None
+ 
+         self.dflash_causal = self.dflash_config.get("causal", False)
+ 
+     @override
++    def allow_multiple_draft_kv_cache_groups(self) -> bool:
++        return True
++
++    @override
++    def initialize_attn_backend(
++        self,
++        kv_cache_config: KVCacheConfig,
++        kernel_block_sizes: list[int] | None = None,
++    ) -> None:
++        super().initialize_attn_backend(kv_cache_config, kernel_block_sizes)
++        self._draft_block_size_by_gid.clear()
++        for attn_group in self.draft_attn_groups:
++            gid = attn_group.kv_cache_group_id
++            self._draft_block_size_by_gid[gid] = (
++                kernel_block_sizes[gid]
++                if kernel_block_sizes is not None and gid < len(kernel_block_sizes)
++                else attn_group.get_metadata_builder().kv_cache_spec.block_size
++            )
++        self._ensure_slot_mapping_buffers()
++
++    def clear_draft_block_tables(self) -> None:
++        self._draft_block_tables.clear()
++
++    def set_draft_block_table(
++        self,
++        kv_cache_gid: int,
++        block_table: torch.Tensor,
++    ) -> None:
++        if kv_cache_gid in self._draft_kv_cache_group_ids:
++            self._draft_block_tables[kv_cache_gid] = block_table
++
++    @override
+     def _create_draft_vllm_config(self) -> VllmConfig:
+         base = super()._create_draft_vllm_config()
+         # The draft model is text-only — clear the target's multimodal
+@@ -89,8 +127,85 @@
+     @override
+     def _warn_if_multimodal(self):
+         # Override to allow multimodal inputs since DFlash supports Qwen3.5 models
++        # Support for multimodal inputs has not been tested.
+         pass
+ 
++    def _ensure_slot_mapping_buffers(self) -> None:
++        gids = self._draft_kv_gids()
++
++        first_gid = gids[0]
++        for gid in gids:
++            if gid in self._slot_mapping_buffers_by_gid:
++                continue
++            if gid == first_gid:
++                self._slot_mapping_buffers_by_gid[gid] = (
++                    self._context_slot_mapping_buffer,
++                    self._slot_mapping_buffer,
++                )
++            else:
++                self._slot_mapping_buffers_by_gid[gid] = (
++                    torch.zeros(
++                        self.max_num_tokens,
++                        dtype=torch.int64,
++                        device=self.device,
++                    ),
++                    torch.zeros(
++                        self.max_query_tokens,
++                        dtype=torch.int64,
++                        device=self.device,
++                    ),
++                )
++
++    def _draft_kv_gids(self) -> list[int]:
++        return self._draft_kv_cache_group_ids or [
++            self.kv_cache_gid if self.kv_cache_gid >= 0 else 0
++        ]
++
++    def _get_dflash_block_table(
++        self,
++        kv_cache_gid: int,
++        cad: CommonAttentionMetadata,
++    ) -> torch.Tensor:
++        block_table = self._draft_block_tables.get(kv_cache_gid)
++        if block_table is not None:
++            return block_table
++        if kv_cache_gid == self.kv_cache_gid or self.kv_cache_gid < 0:
++            return cad.block_table_tensor
++        raise RuntimeError(
++            "Missing DFlash KV metadata for draft KV cache group "
++            f"{kv_cache_gid}. This is required when DFlash draft layers span "
++            "multiple KV cache groups."
++        )
++
++    def _get_dflash_context_slot_mapping(
++        self,
++        num_context: int,
++    ) -> torch.Tensor | dict[str, torch.Tensor]:
++        if not self._draft_layer_to_kv_cache_gid:
++            return self._context_slot_mapping_buffer[:num_context]
++        return {
++            layer_name: self._slot_mapping_buffers_by_gid[
++                self._draft_layer_to_kv_cache_gid[layer_name]
++            ][0][:num_context]
++            for layer_name in self._draft_attn_layer_names
++        }
++
++    @override
++    def _get_slot_mapping(
++        self,
++        num_tokens: int,
++        slot_mapping: torch.Tensor | None = None,
++    ) -> dict[str, torch.Tensor]:
++        self._ensure_slot_mapping_buffers()
++        if self._draft_layer_to_kv_cache_gid:
++            return {
++                layer_name: self._slot_mapping_buffers_by_gid[
++                    self._draft_layer_to_kv_cache_gid[layer_name]
++                ][1][:num_tokens]
++                for layer_name in self._draft_attn_layer_names
++            }
++        return super()._get_slot_mapping(num_tokens, slot_mapping)
++
+     @override
+     def set_inputs_first_pass(
+         self,
+@@ -109,11 +224,9 @@
+         num_query_per_req = 1 + self.num_speculative_tokens
+         num_query_total = batch_size * num_query_per_req
+ 
+-        # Store for build_model_inputs_first_pass to use
+         self._dflash_num_context = num_context
+ 
+-        # We don't need to copy into a buffer here since the context preprocessing
+-        # does not run in a CUDA graph
++        # Context preprocessing does not run in a CUDA graph.
+         self._dflash_hidden_states = target_hidden_states
+ 
+         token_indices_to_sample = torch.empty(
+@@ -122,8 +235,7 @@
+             device=self.device,
+         )
+ 
+-        # Launch fused triton kernel for input_ids, positions, slot_mapping,
+-        # and token_indices_to_sample
++        # Fill query inputs and per-KV-group slot mappings.
+         max_ctx_per_req = cad.max_query_len
+         max_tokens_per_req = max_ctx_per_req + num_query_per_req
+         BLOCK_SIZE = min(256, triton.next_power_of_2(max_tokens_per_req))
+@@ -131,36 +243,48 @@
+         grid = (batch_size, num_blocks)
+ 
+         has_num_rejected = num_rejected_tokens_gpu is not None
+-        copy_and_expand_dflash_inputs_kernel[grid](
+-            # Inputs
+-            next_token_ids_ptr=next_token_ids,
+-            target_positions_ptr=target_positions,
+-            # Outputs
+-            out_input_ids_ptr=self.input_ids,
+-            out_context_positions_ptr=self._context_positions_buffer,
+-            out_query_positions_ptr=self.positions,
+-            out_context_slot_mapping_ptr=self._context_slot_mapping_buffer,
+-            out_query_slot_mapping_ptr=self._slot_mapping_buffer,
+-            out_token_indices_ptr=token_indices_to_sample,
+-            # Block table
+-            block_table_ptr=cad.block_table_tensor,
+-            block_table_stride=cad.block_table_tensor.stride(0),
+-            # Metadata
+-            query_start_loc_ptr=cad.query_start_loc,
+-            num_rejected_tokens_ptr=(
+-                num_rejected_tokens_gpu if has_num_rejected else 0
+-            ),
+-            # Scalars
+-            parallel_drafting_token_id=self.parallel_drafting_token_id,
+-            block_size=self.block_size,
+-            num_query_per_req=num_query_per_req,
+-            num_speculative_tokens=self.num_speculative_tokens,
+-            total_input_tokens=num_context,
+-            BLOCK_SIZE=BLOCK_SIZE,
+-            HAS_NUM_REJECTED=has_num_rejected,
+-        )
++        self._ensure_slot_mapping_buffers()
++        draft_kv_group_ids = self._draft_kv_gids()
++        for kv_cache_gid in draft_kv_group_ids:
++            context_slot_mapping_buffer, query_slot_mapping_buffer = (
++                self._slot_mapping_buffers_by_gid[kv_cache_gid]
++            )
++            block_table = self._get_dflash_block_table(kv_cache_gid, cad)
++            copy_and_expand_dflash_inputs_kernel[grid](
++                # Inputs
++                next_token_ids_ptr=next_token_ids,
++                target_positions_ptr=target_positions,
++                # Outputs
++                out_input_ids_ptr=self.input_ids,
++                out_context_positions_ptr=self._context_positions_buffer,
++                out_query_positions_ptr=self.positions,
++                out_context_slot_mapping_ptr=context_slot_mapping_buffer,
++                out_query_slot_mapping_ptr=query_slot_mapping_buffer,
++                out_token_indices_ptr=token_indices_to_sample,
++                # Block table
++                block_table_ptr=block_table,
++                block_table_stride=block_table.stride(0),
++                # Metadata
++                query_start_loc_ptr=cad.query_start_loc,
++                num_rejected_tokens_ptr=(
++                    num_rejected_tokens_gpu if has_num_rejected else 0
++                ),
++                # Scalars
++                parallel_drafting_token_id=self.parallel_drafting_token_id,
++                block_size=self._draft_block_size_by_gid.get(
++                    kv_cache_gid, self.block_size
++                ),
++                num_query_per_req=num_query_per_req,
++                num_speculative_tokens=self.num_speculative_tokens,
++                total_input_tokens=num_context,
++                BLOCK_SIZE=BLOCK_SIZE,
++                HAS_NUM_REJECTED=has_num_rejected,
++            )
+ 
+-        query_slot_mapping = self._slot_mapping_buffer[:num_query_total]
++        primary_kv_cache_gid = draft_kv_group_ids[0]
++        query_slot_mapping = self._slot_mapping_buffers_by_gid[primary_kv_cache_gid][1][
++            :num_query_total
++        ]
+         new_query_start_loc = self.arange[: batch_size + 1] * num_query_per_req
+ 
+         # In padded mode, cad.seq_lens includes rejected tokens. Subtract
+@@ -169,12 +293,6 @@
+         if has_num_rejected:
+             effective_seq_lens = effective_seq_lens - num_rejected_tokens_gpu
+ 
+-        # Skip num_rejected_tokens (GPU-only); overestimating is fine here.
+-        new_seq_lens_cpu_upper_bound = (
+-            cad.seq_lens_cpu_upper_bound + num_query_per_req
+-            if cad.seq_lens_cpu_upper_bound is not None
+-            else None
+-        )
+         new_cad = CommonAttentionMetadata(
+             query_start_loc=new_query_start_loc,
+             seq_lens=effective_seq_lens + num_query_per_req,
+@@ -184,12 +302,11 @@
+             ),
+             _seq_lens_cpu=None,
+             _num_computed_tokens_cpu=None,
+-            seq_lens_cpu_upper_bound=new_seq_lens_cpu_upper_bound,
+             num_reqs=cad.num_reqs,
+             num_actual_tokens=num_query_total,
+             max_query_len=num_query_per_req,
+             max_seq_len=cad.max_seq_len + num_query_per_req,
+-            block_table_tensor=cad.block_table_tensor,
++            block_table_tensor=self._get_dflash_block_table(primary_kv_cache_gid, cad),
+             slot_mapping=query_slot_mapping,
+             causal=self.dflash_causal,
+         )
+@@ -262,15 +379,13 @@
+         num_input_tokens: int,
+         mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+     ) -> tuple[dict[str, Any], int]:
+-        # Context and query positions/slots were written to separate
+-        # buffers by the kernel — no copy needed.
++        # Context and query positions/slots were written by the kernel.
+         num_context = self._dflash_num_context
+ 
+-        # Pre-insert context KVs directly into cache
+         self.model.precompute_and_store_context_kv(
+             self._dflash_hidden_states,  # Shape is already [num_context, hidden_size]
+             self._context_positions_buffer[:num_context],
+-            self._context_slot_mapping_buffer[:num_context],
++            self._get_dflash_context_slot_mapping(num_context),
+         )
+         return (
+             dict(
+@@ -285,12 +400,54 @@
+     def build_per_group_and_layer_attn_metadata(
+         self, cad: CommonAttentionMetadata, draft_index: int = 0
+     ) -> tuple[list[object], dict[str, object]]:
+-        per_group, per_layer = super().build_per_group_and_layer_attn_metadata(
+-            cad, draft_index
++        self._ensure_slot_mapping_buffers()
++        sliding_layer_names: set[str] = getattr(
++            self.model, "sliding_attention_layer_names", set()
+         )
++
++        per_group: list[object] = []
++        per_layer: dict[str, object] = {}
++        for attn_group in self.draft_attn_groups:
++            kv_cache_gid = attn_group.kv_cache_group_id
++            group_cad = cad.replace(
++                block_table_tensor=self._get_dflash_block_table(kv_cache_gid, cad),
++                slot_mapping=self._slot_mapping_buffers_by_gid[kv_cache_gid][1][
++                    : cad.num_actual_tokens
++                ],
++                causal=self.dflash_causal,
++            )
++            attn_metadata = attn_group.get_metadata_builder().build_for_drafting(
++                common_attn_metadata=group_cad,
++                draft_index=draft_index,
++            )
++            per_group.append(attn_metadata)
++            for layer_name in attn_group.layer_names:
++                per_layer[layer_name] = attn_metadata
++
++            # DFlash layers consume attention metadata through the per-layer
++            # forward context. Keep the non-causal group metadata for
++            # group-level spec decode checks, and specialize only the SWA
++            # layers that need a causal sliding-window mask.
++            causal_layers = sliding_layer_names & set(attn_group.layer_names)
++            if causal_layers:
++                causal_attn_metadata = (
++                    attn_group.get_metadata_builder().build_for_drafting(
++                        common_attn_metadata=group_cad.replace(causal=True),
++                        draft_index=draft_index,
++                    )
++                )
++                for layer_name in causal_layers:
++                    per_layer[layer_name] = causal_attn_metadata
++
+         if not self.dflash_causal:
+-            # Require all layers to support non-causal attention when required by DFlash
++            # Require the expected causality per layer when DFlash is non-causal.
+             for layer_name, attn_metadata in per_layer.items():
++                if layer_name in sliding_layer_names:
++                    assert getattr(attn_metadata, "causal", None) is True, (
++                        f"Attention metadata for sliding layer {layer_name} does not"
++                        " have causal support, which is required for DFlash SWA."
++                    )
++                    continue
+                 assert getattr(attn_metadata, "causal", None) is False, (
+                     f"Attention metadata for layer {layer_name} does not have"
+                     " non-causal support, which is required for DFlash."
+--- a/vllm/v1/spec_decode/llm_base_proposer.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/v1/spec_decode/llm_base_proposer.py	2026-07-05 19:21:26.586645576 +0900
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from importlib.util import find_spec
+ from typing import Any, cast
+ 
+@@ -32,7 +33,11 @@
+ from vllm.v1.attention.backends.registry import AttentionBackendEnum
+ from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+ from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
+-from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
++from vllm.v1.kv_cache_interface import (
++    KVCacheConfig,
++    KVCacheSpec,
++    UniformTypeKVCacheSpecs,
++)
+ from vllm.v1.sample.metadata import SamplingMetadata
+ from vllm.v1.sample.ops.topk_topp_sampler import (
+     empty_exponential_noise_like,
+@@ -138,6 +143,8 @@
+ 
+         self.draft_attn_groups: list[AttentionGroup] = []
+         self.kv_cache_gid: int = -1
++        self._draft_layer_to_kv_cache_gid: dict[str, int] = {}
++        self._draft_kv_cache_group_ids: list[int] = []
+         self.eagle3_use_aux_hidden_state: bool = (
+             self._get_eagle3_use_aux_hidden_state_from_config()
+         )
+@@ -238,6 +245,20 @@
+             and self.speculative_config.draft_sample_method == "probabilistic"
+         )
+         self._last_draft_probs: torch.Tensor | None = None
++        # DSpark confidence-head dynamic-K threshold (serve-time knob, env var).
++        # 0.0 (default, unset) => no truncation: full num_spec block every step,
++        # i.e. byte-identical to the no-confidence behavior (official
++        # _confident_prefix_length returns block_size when threshold<=0). A
++        # positive threshold trims each draft row to its confident PREFIX.
++        try:
++            self._conf_threshold: float = float(
++                os.environ.get("DSPARK_CONF_THRESHOLD", "0.0") or 0.0
++            )
++        except (TypeError, ValueError):
++            self._conf_threshold = 0.0
++        # Per-row confident prefix lengths for the last proposed block, in
++        # input_batch row order ([B] list of ints), or None when no truncation.
++        self._last_draft_prefix_lengths: list[int] | None = None
+ 
+         self._slot_mapping_buffer = torch.zeros(
+             self.max_positions, dtype=torch.int64, device=device
+@@ -440,6 +461,95 @@
+     def take_last_draft_probs(self) -> torch.Tensor | None:
+         return self._last_draft_probs
+ 
++    def take_last_draft_prefix_lengths(self) -> list[int] | None:
++        """Per-row confident PREFIX lengths for the just-proposed block ([B] ints
++        in input_batch row order), or None when dynamic-K is inactive. Read by
++        the model runner right after propose(), mirroring take_last_draft_probs."""
++        return self._last_draft_prefix_lengths
++
++    def _compute_conf_prefix_lengths(
++        self,
++        sample_hidden_states: torch.Tensor,
++        draft_block: torch.Tensor,
++        first_prev_token_ids: torch.Tensor,
++    ) -> None:
++        """DSpark confidence-head dynamic-K: per-row confident PREFIX length.
++
++        Sets self._last_draft_prefix_lengths to a [B] list giving, for each row,
++        the number of LEADING draft positions whose accept-rate confidence is
++        >= threshold (== first position with sigmoid(conf) < threshold; official
++        draft_ops._confident_prefix_length). No-op (None) unless a positive
++        threshold is configured AND the draft model carries a confidence head.
++
++        The lengths are applied downstream as a PREFIX slice (drop the tail only)
++        in GPUModelRunner.take_draft_token_ids, which keeps the draft_probs
++        [row, :num_draft] slice and the ragged rejection sampler structurally
++        aligned -> lossless regardless of confidence quality.
++        """
++        self._last_draft_prefix_lengths = None
++        _dbg = bool(os.environ.get("DSPARK_DEBUG"))
++        # MEASURE mode: compute + log the head's per-position predicted accept
++        # (sigmoid) even when threshold<=0 (no truncation), to compare serve-path
++        # head calibration against the realized per-position acceptance rates that
++        # vLLM logs in its SpecDecoding metrics. Answers "is the head accurate at
++        # serve?" directly instead of trusting the offline AUROC.
++        _measure = bool(os.environ.get("DSPARK_MEASURE"))
++        if self._conf_threshold <= 0.0 and not _measure:
++            return
++        conf_head = getattr(getattr(self.model, "model", None), "confidence_head", None)
++        if conf_head is None:
++            return
++        conf_logits = self.model.predict_confidence_step(
++            sample_hidden_states,
++            draft_block,
++            first_prev_token_ids,
++            self.num_speculative_tokens,
++        )  # [B, num_spec] float32
++        probs = conf_logits.sigmoid()
++        if _measure:
++            # accumulate per-position predicted sigmoid (sum + count) and log a
++            # running per-position mean; offline-comparable to realized per-pos accept.
++            pos_sum = getattr(self, "_dspark_pos_sum", None)
++            if pos_sum is None:
++                pos_sum = probs.float().sum(0)
++                self._dspark_pos_cnt = probs.shape[0]
++            else:
++                pos_sum = pos_sum + probs.float().sum(0)
++                self._dspark_pos_cnt += probs.shape[0]
++            self._dspark_pos_sum = pos_sum
++            n = getattr(self, "_dspark_meas_n", 0)
++            if n < 40:
++                self._dspark_meas_n = n + 1
++                mean_pp = (pos_sum / self._dspark_pos_cnt).tolist()
++                logger.info(
++                    "DSPARK measure perpos_pred_accept(mean)=%s (rows=%d)",
++                    [round(x, 3) for x in mean_pp], self._dspark_pos_cnt,
++                )
++        # keep[:, k] = 1 while confident; confident PREFIX length = number of
++        # leading 1s = sum of the running cumprod (zeros out after the first 0).
++        if self._conf_threshold <= 0.0:
++            return  # measure-only: no truncation
++        keep = (probs >= self._conf_threshold).to(torch.int32)
++        lengths = torch.cumprod(keep, dim=1).sum(dim=1)  # [B] in [0, num_spec]
++        if _dbg:
++            n = getattr(self, "_dspark_dbg_n", 0)
++            if n < 8:
++                self._dspark_dbg_n = n + 1
++                p = probs.float()
++                logger.info(
++                    "DSPARK conf: thr=%.3f sigmoid[min=%.3f mean=%.3f max=%.3f] "
++                    "lengths=%s (num_spec=%d)",
++                    self._conf_threshold,
++                    p.min().item(),
++                    p.mean().item(),
++                    p.max().item(),
++                    lengths.to("cpu").tolist(),
++                    self.num_speculative_tokens,
++                )
++        self._last_draft_prefix_lengths = lengths.to(
++            "cpu", dtype=torch.int32
++        ).tolist()
++
+     def propose(
+         self,
+         num_speculative_tokens,
+@@ -462,6 +572,7 @@
+     ) -> torch.Tensor:
+         self.num_speculative_tokens = num_speculative_tokens
+         self._last_draft_probs = None
++        self._last_draft_prefix_lengths = None
+         batch_size = common_attn_metadata.batch_size()
+ 
+         if self.method in ("eagle3", "dflash"):
+@@ -548,6 +659,78 @@
+ 
+         # Early exit if there is only one draft token to be generated.
+         if self.num_speculative_tokens == 1 or self.parallel_drafting:
++            # DSpark VanillaMarkov semi-AR greedy shortcut: when the draft model
++            # carries a markov head and the whole batch is greedy, draft the
++            # parallel block LEFT-TO-RIGHT with a per-position markov logit bias
++            # instead of one parallel argmax. LOSSLESS under greedy: the target
++            # verify re-checks every token vs the target argmax, independent of
++            # how the draft was produced. next_token_ids is the verified bonus
++            # token before draft pos 0 (== markov first_prev). This path
++            # intentionally takes priority over the use_local_argmax_reduction
++            # get_top_tokens branch inside _sample_draft_tokens, which would
++            # bypass full logits and drop the markov bias.
++            mk = getattr(getattr(self.model, "model", None), "markov_head", None)
++            if (
++                self.parallel_drafting
++                and self.num_speculative_tokens > 1
++                and mk is not None
++                and sampling_metadata.all_greedy
++            ):
++                # [B, num_spec], already matching the .view(-1, num_spec) contract
++                draft_block = self.model.sample_draft_block_semiar(
++                    sample_hidden_states,
++                    next_token_ids,
++                    self.num_speculative_tokens,
++                )
++                # DSpark confidence-head dynamic-K (PREFIX-ONLY truncate); no-op
++                # unless DSPARK_CONF_THRESHOLD>0. Greedy realized prev == argmax'd
++                # block (semi-AR), so confidence reads the true serve predecessor.
++                self._compute_conf_prefix_lengths(
++                    sample_hidden_states, draft_block, next_token_ids
++                )
++                return draft_block
++            # DSpark VanillaMarkov semi-AR SAMPLING shortcut (temp>0 lossless).
++            # Only taken in the probabilistic regime where draft_probs ARE
++            # consumed by the rejection sampler (self._enable_probabilistic_draft_probs)
++            # AND the batch is not all-greedy (mixed/random). The L->R markov
++            # draw reports the EXACT q_k it sampled from, so standard rejection
++            # sampling stays lossless. CRITICAL GUARD: if the probabilistic gate
++            # is off, draft_probs would be None -- a markov-SAMPLED draft without
++            # a reported q is NON-lossless -- so we must fall through to the
++            # existing greedy-argmax draft (correctly one-hot) instead. The
++            # all_greedy case is handled by the greedy markov branch above.
++            if (
++                self.parallel_drafting
++                and self.num_speculative_tokens > 1
++                and mk is not None
++                and self._enable_probabilistic_draft_probs
++                and not sampling_metadata.all_greedy
++            ):
++                sampled_tokens, corrected_probs = (
++                    self.model.sample_draft_block_semiar_sample(
++                        sample_hidden_states,
++                        next_token_ids,
++                        self.num_speculative_tokens,
++                        sampling_metadata.temperature,
++                        sampling_metadata.all_random,
++                        self.use_fp64_gumbel,
++                    )
++                )
++                # Match the parallel path's _last_draft_probs contract EXACTLY
++                # (shape [B, num_spec, V], float32, contiguous); see the
++                # draft_probs.view(...).contiguous() population below.
++                self._last_draft_probs = corrected_probs.view(
++                    -1, self.num_speculative_tokens, corrected_probs.shape[-1]
++                ).contiguous()
++                # DSpark confidence-head dynamic-K (PREFIX-ONLY truncate); no-op
++                # unless DSPARK_CONF_THRESHOLD>0. Realized prev == the L->R SAMPLED
++                # block, so confidence reads the true serve predecessor. PREFIX
++                # truncation stays lossless: q_0..q_{L-1} in _last_draft_probs are
++                # unchanged and the verifier slices draft_probs[row, :num_draft].
++                self._compute_conf_prefix_lengths(
++                    sample_hidden_states, sampled_tokens, next_token_ids
++                )
++                return sampled_tokens.view(-1, self.num_speculative_tokens)
+             draft_token_ids, draft_probs = self._sample_draft_tokens(
+                 sample_hidden_states, sampling_metadata
+             )
+@@ -1595,6 +1778,9 @@
+             == 1
+         ), "All drafting layers should belong to the same kv cache group"
+ 
++    def allow_multiple_draft_kv_cache_groups(self) -> bool:
++        return False
++
+     def initialize_attn_backend(
+         self,
+         kv_cache_config: KVCacheConfig,
+@@ -1609,47 +1795,61 @@
+             AttentionLayerBase,  # type: ignore[type-abstract]
+         )
+ 
+-        # Find which kv_cache_group the draft layers belong to
+-        self.validate_same_kv_cache_group(kv_cache_config)
+-        kv_cache_spec = None
+-        for gid, group in enumerate(kv_cache_config.kv_cache_groups):
+-            if self._draft_attn_layer_names & set(group.layer_names):
+-                self.kv_cache_gid = gid
+-                kv_cache_spec = group.kv_cache_spec
+-                break
+-
+-        attention_groups: dict[tuple[str, str], AttentionGroup] = {}
+-        if kv_cache_spec is not None:
+-            for layer_name in self._draft_attn_layer_names:
+-                attn_backend = all_attn_layers[layer_name].get_attn_backend()
+-                backend_key = attn_backend.full_cls_name()
+-                if backend_key not in attention_groups:
+-                    layer_kv_cache_spec = kv_cache_spec
+-                    if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
+-                        layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[
+-                            layer_name
+-                        ]
+-
+-                    kernel_block_size = (
+-                        kernel_block_sizes[self.kv_cache_gid]
+-                        if kernel_block_sizes is not None
+-                        and self.kv_cache_gid < len(kernel_block_sizes)
+-                        else None
+-                    )
+-                    attn_group = AttentionGroup(
+-                        backend=attn_backend,
+-                        layer_names=[layer_name],
+-                        kv_cache_spec=layer_kv_cache_spec,
+-                        kv_cache_group_id=self.kv_cache_gid,
+-                    )
+-                    attn_group.create_metadata_builders(
+-                        self.vllm_config,
+-                        self.device,
+-                        kernel_block_size=kernel_block_size,
+-                    )
+-                    attention_groups[backend_key] = attn_group
+-                else:
+-                    attention_groups[backend_key].layer_names.append(layer_name)
++        self._draft_layer_to_kv_cache_gid = {
++            layer_name: gid
++            for gid, group in enumerate(kv_cache_config.kv_cache_groups)
++            for layer_name in group.layer_names
++            if layer_name in self._draft_attn_layer_names
++        }
++        missing_layers = self._draft_attn_layer_names - set(
++            self._draft_layer_to_kv_cache_gid
++        )
++        assert not missing_layers, (
++            "Draft attention layers are missing from KV cache groups: "
++            f"{sorted(missing_layers)}"
++        )
++        self._draft_kv_cache_group_ids = sorted(
++            set(self._draft_layer_to_kv_cache_gid.values())
++        )
++        if not self.allow_multiple_draft_kv_cache_groups():
++            assert len(self._draft_kv_cache_group_ids) == 1, (
++                "All drafting layers should belong to the same kv cache group"
++            )
++        self.kv_cache_gid = self._draft_kv_cache_group_ids[0]
++
++        attention_groups: dict[
++            tuple[int, tuple[str, str], KVCacheSpec], AttentionGroup
++        ] = {}
++        for layer_name in self._draft_attn_layer_names:
++            gid = self._draft_layer_to_kv_cache_gid[layer_name]
++            kv_cache_spec = kv_cache_config.kv_cache_groups[gid].kv_cache_spec
++            layer_kv_cache_spec = kv_cache_spec
++            if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
++                layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[layer_name]
++
++            attn_backend = all_attn_layers[layer_name].get_attn_backend()
++            backend_key = attn_backend.full_cls_name()
++            group_key = (gid, backend_key, layer_kv_cache_spec)
++            if group_key not in attention_groups:
++                kernel_block_size = (
++                    kernel_block_sizes[gid]
++                    if kernel_block_sizes is not None and gid < len(kernel_block_sizes)
++                    else None
++                )
++                attn_group = AttentionGroup(
++                    backend=attn_backend,
++                    layer_names=[layer_name],
++                    kv_cache_spec=layer_kv_cache_spec,
++                    kv_cache_group_id=gid,
++                )
++                attn_group.create_metadata_builders(
++                    self.vllm_config,
++                    self.device,
++                    kernel_block_size=kernel_block_size,
++                )
++                attention_groups[group_key] = attn_group
++            else:
++                attention_groups[group_key].layer_names.append(layer_name)
+ 
+         self.draft_attn_groups = list(attention_groups.values())
+         self.block_size = (
+--- a/vllm/v1/spec_decode/utils.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/v1/spec_decode/utils.py	2026-07-03 05:39:55.792932188 +0900
+@@ -501,20 +501,13 @@
+     ctx_start = tl.load(query_start_loc_ptr + req_idx)
+     ctx_end = tl.load(query_start_loc_ptr + req_idx + 1)
+     num_ctx = ctx_end - ctx_start
+-    total_tokens = num_ctx + num_query_per_req
+ 
+     j = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+-    in_bounds = j < total_tokens
++    in_bounds = j < (num_ctx + num_query_per_req)
+     is_ctx = j < num_ctx
+     is_query = (~is_ctx) & in_bounds
+     query_off = j - num_ctx  # offset within query portion (0-indexed)
+ 
+-    # --- Positions ---
+-    # Context: load from target_positions
+-    ctx_pos_idx = tl.minimum(ctx_start + j, total_input_tokens - 1)
+-    ctx_pos = tl.load(target_positions_ptr + ctx_pos_idx, mask=is_ctx, other=0)
+-
+-    # Query: last_valid_pos + 1 + query_off
+     # In padded mode, ctx_end includes rejected tokens; use valid_ctx_end
+     # to find the last accepted context position.
+     if HAS_NUM_REJECTED:
+@@ -522,14 +515,37 @@
+         valid_ctx_end = ctx_end - num_rejected
+     else:
+         valid_ctx_end = ctx_end
+-    last_pos = tl.load(target_positions_ptr + valid_ctx_end - 1)
++
++    valid_num_ctx = valid_ctx_end - ctx_start
++    is_valid_ctx = j < valid_num_ctx
++
++    # --- Positions ---
++    # Context: load from target_positions. Rejected context positions are
++    # don't-care because their slot mappings are masked out below.
++    ctx_pos_idx = tl.minimum(ctx_start + j, total_input_tokens - 1)
++    ctx_pos = tl.load(target_positions_ptr + ctx_pos_idx, mask=is_ctx, other=0)
++
++    # Query: last_valid_pos + 1 + query_off. If the previous sampled output
++    # was discarded, there may be no valid context token from that target pass;
++    # start from the first scheduled position in that case.
++    fallback_last_pos = tl.load(target_positions_ptr + ctx_start) - 1
++    last_valid_pos_idx = tl.maximum(valid_ctx_end - 1, ctx_start)
++    last_pos = tl.load(
++        target_positions_ptr + last_valid_pos_idx,
++        mask=valid_num_ctx > 0,
++        other=fallback_last_pos,
++    )
+     query_pos = last_pos + 1 + query_off
+ 
+     positions = tl.where(is_ctx, ctx_pos, query_pos)
+ 
+     # Context and query positions go to separate buffers.
+     ctx_pos_out = ctx_start + j
+-    tl.store(out_context_positions_ptr + ctx_pos_out, ctx_pos, mask=is_ctx)
++    tl.store(
++        out_context_positions_ptr + ctx_pos_out,
++        tl.where(is_valid_ctx, ctx_pos, 0),
++        mask=is_ctx,
++    )
+     query_out = req_idx * num_query_per_req + query_off
+     tl.store(out_query_positions_ptr + query_out, query_pos, mask=is_query)
+ 
+@@ -543,7 +559,11 @@
+         other=0,
+     ).to(tl.int64)
+     slot = block_id * block_size + (positions % block_size)
+-    tl.store(out_context_slot_mapping_ptr + ctx_pos_out, slot, mask=is_ctx)
++    tl.store(
++        out_context_slot_mapping_ptr + ctx_pos_out,
++        tl.where(is_valid_ctx, slot, -1),
++        mask=is_ctx,
++    )
+     tl.store(out_query_slot_mapping_ptr + query_out, slot, mask=is_query)
+ 
+     # --- Input IDs (query tokens only) ---
+--- a/vllm/v1/worker/gpu_model_runner.py	2026-06-29 08:25:48.000000000 +0900
++++ b/vllm/v1/worker/gpu_model_runner.py	2026-07-03 05:39:55.793487067 +0900
+@@ -2457,6 +2457,14 @@
+         # Prepare the attention metadata for each KV cache group and make layers
+         # in the same group share the same metadata.
+         spec_decode_common_attn_metadata = None
++        dflash_drafter = (
++            self.drafter
++            if self.speculative_config and isinstance(self.drafter, DFlashProposer)
++            else None
++        )
++        if dflash_drafter is not None:
++            dflash_drafter.clear_draft_block_tables()
++
+         for kv_cache_gid, kv_cache_group in enumerate(kv_cache_groups):
+             cm = copy(cm_base)  # shallow copy
+ 
+@@ -2472,6 +2480,11 @@
+                 cm.block_table_tensor = _get_block_table(kv_cache_gid)
+                 cm.slot_mapping = slot_mappings[kv_cache_gid]
+ 
++            if dflash_drafter is not None:
++                dflash_drafter.set_draft_block_table(
++                    kv_cache_gid, cm.block_table_tensor
++                )
++
+             if self.speculative_config and spec_decode_common_attn_metadata is None:
+                 if isinstance(
+                     self.drafter,
+@@ -7078,6 +7091,118 @@
+         for attn_groups in self.attn_groups:
+             yield from attn_groups
+ 
++    @staticmethod
++    def _get_kv_cache_stride_order(
++        attn_backend: type[AttentionBackend],
++        kv_cache_shape: tuple[int, ...],
++    ) -> tuple[int, ...]:
++        try:
++            kv_cache_stride_order = attn_backend.get_kv_cache_stride_order()
++            assert len(kv_cache_stride_order) == len(kv_cache_shape)
++            return kv_cache_stride_order
++        except (AttributeError, NotImplementedError):
++            return tuple(range(len(kv_cache_shape)))
++
++    @classmethod
++    def _get_standard_kv_cache_orders(
++        cls,
++        attn_backend: type[AttentionBackend],
++        kv_cache_shape: tuple[int, ...],
++        num_blocks: int,
++    ) -> tuple[tuple[int, ...], tuple[str, ...] | None, tuple[str, ...] | None]:
++        stride_order = cls._get_kv_cache_stride_order(attn_backend, kv_cache_shape)
++        if len(kv_cache_shape) != 5:
++            return stride_order, None, None
++        if kv_cache_shape[:2] == (2, num_blocks):
++            public_order = ("kv", "block", "token", "head", "dim")
++        elif kv_cache_shape[:2] == (num_blocks, 2):
++            public_order = ("block", "kv", "token", "head", "dim")
++        else:
++            return stride_order, None, None
++        return stride_order, public_order, tuple(public_order[i] for i in stride_order)
++
++    @staticmethod
++    def _view_kv_cache_with_physical_order(
++        raw_tensor: torch.Tensor,
++        kv_cache_shape: tuple[int, ...],
++        public_order: tuple[str, ...],
++        physical_order: tuple[str, ...],
++    ) -> torch.Tensor:
++        # Backends can expose the same standard KV cache with different public
++        # shapes or physical orders. When they share one raw tensor, keep each
++        # backend's public shape but map it to the shared physical layout.
++        dim_sizes = dict(zip(public_order, kv_cache_shape))
++        physical_strides: dict[str, int] = {}
++        stride = 1
++        for dim in reversed(physical_order):
++            physical_strides[dim] = stride
++            stride *= dim_sizes[dim]
++        public_strides = tuple(physical_strides[dim] for dim in public_order)
++        return torch.as_strided(
++            raw_tensor,
++            size=kv_cache_shape,
++            stride=public_strides,
++        )
++
++    @staticmethod
++    def _get_attention_kv_cache_shape(
++        attn_backend: type[AttentionBackend],
++        kv_cache_spec: AttentionSpec,
++        num_blocks: int,
++        kernel_block_size: int,
++        cache_dtype_str: str,
++    ) -> tuple[int, ...]:
++        # For MLA with compression, storage_block_size != block_size.
++        if kv_cache_spec.storage_block_size != kv_cache_spec.block_size:
++            shape_block_size = kv_cache_spec.storage_block_size
++        else:
++            shape_block_size = kernel_block_size
++        return attn_backend.get_kv_cache_shape(
++            num_blocks,
++            shape_block_size,
++            kv_cache_spec.num_kv_heads,
++            kv_cache_spec.head_size,
++            cache_dtype_str=cache_dtype_str,
++        )
++
++    def _get_raw_tensor_physical_orders(
++        self,
++        kv_cache_raw_tensors: dict[str, torch.Tensor],
++        kernel_block_sizes: list[int],
++    ) -> dict[int, set[tuple[str, ...]]]:
++        raw_tensor_physical_orders: dict[int, set[tuple[str, ...]]] = defaultdict(set)
++        for group in self._kv_cache_spec_attn_group_iterator():
++            kv_cache_spec = group.kv_cache_spec
++            if group.kv_cache_group_id == len(kernel_block_sizes) or not isinstance(
++                kv_cache_spec, AttentionSpec
++            ):
++                continue
++            kernel_block_size = kernel_block_sizes[group.kv_cache_group_id]
++            for layer_name in group.layer_names:
++                if (
++                    layer_name in self.runner_only_attn_layers
++                    or layer_name not in kv_cache_raw_tensors
++                ):
++                    continue
++                raw_tensor = kv_cache_raw_tensors[layer_name]
++                num_blocks = raw_tensor.numel() // kv_cache_spec.page_size_bytes
++                num_blocks *= kv_cache_spec.block_size // kernel_block_size
++                kv_cache_shape = self._get_attention_kv_cache_shape(
++                    group.backend,
++                    kv_cache_spec,
++                    num_blocks,
++                    kernel_block_size,
++                    self.cache_config.cache_dtype,
++                )
++                _, _, physical_order = self._get_standard_kv_cache_orders(
++                    group.backend,
++                    kv_cache_shape,
++                    num_blocks,
++                )
++                if physical_order is not None:
++                    raw_tensor_physical_orders[id(raw_tensor)].add(physical_order)
++        return raw_tensor_physical_orders
++
+     def _reshape_kv_cache_tensors(
+         self,
+         kv_cache_raw_tensors: dict[str, torch.Tensor],
